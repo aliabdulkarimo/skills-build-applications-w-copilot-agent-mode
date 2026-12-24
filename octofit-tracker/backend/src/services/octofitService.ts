@@ -64,27 +64,72 @@ export async function createTeam(input: unknown) {
     throw Object.assign(new Error('Invalid team input'), { status: 400 });
   }
 
-  const memberIds = members as string[];
-  if (memberIds.length > 0) {
-    const foundMembers = await User.find({
-      _id: { $in: memberIds.map((memberId) => new mongoose.Types.ObjectId(memberId)) },
-    }).select('_id').lean();
-    if (foundMembers.length !== memberIds.length) {
-      throw Object.assign(new Error('Team references missing users'), { status: 404 });
-    }
+  const memberIds = [...new Set((members as string[]).map((memberId) => memberId.toLowerCase()))];
+  const memberObjectIds = memberIds.map((memberId) => new mongoose.Types.ObjectId(memberId));
+  const foundMembers = memberIds.length > 0
+    ? await User.find({ _id: { $in: memberObjectIds } }).select('_id team').lean()
+    : [];
+  if (foundMembers.length !== memberIds.length) {
+    throw Object.assign(new Error('Team references missing users'), { status: 404 });
   }
+
+  const previousTeams = memberIds.length > 0
+    ? await Team.find({ members: { $in: memberObjectIds } }).select('_id members').lean()
+    : [];
+  const previousMemberships = previousTeams.map((previousTeam) => ({
+    teamId: previousTeam._id,
+    memberIds: previousTeam.members.filter((memberId) =>
+      memberIds.includes(memberId.toString().toLowerCase()),
+    ),
+  }));
 
   const team = await Team.create({
     name: name.trim(),
     mascot: mascot.trim(),
-    members: memberIds.map((memberId) => new mongoose.Types.ObjectId(memberId)),
+    members: memberObjectIds,
   });
 
-  if (memberIds.length > 0) {
-    await User.updateMany(
-      { _id: { $in: team.members } },
-      { $set: { team: team._id } },
-    );
+  try {
+    if (memberIds.length > 0) {
+      const userUpdate = await User.updateMany(
+        { _id: { $in: memberObjectIds } },
+        { $set: { team: team._id } },
+      );
+      if (userUpdate.matchedCount !== memberIds.length) {
+        throw new Error('Team members changed while creating the team');
+      }
+      if (previousTeams.length > 0) {
+        await Team.updateMany(
+          { _id: { $in: previousTeams.map((previousTeam) => previousTeam._id) } },
+          { $pull: { members: { $in: memberObjectIds } } },
+        );
+      }
+    }
+  } catch (error) {
+    const rollbackOperations: Promise<unknown>[] = [
+      ...foundMembers.map((member) => User.updateOne(
+        { _id: member._id },
+        member.team === undefined ? { $unset: { team: 1 } } : { $set: { team: member.team } },
+      )),
+      ...previousMemberships
+        .filter((previousMembership) => previousMembership.memberIds.length > 0)
+        .map((previousMembership) => Team.updateOne(
+          { _id: previousMembership.teamId },
+          { $addToSet: { members: { $each: previousMembership.memberIds } } },
+        )),
+      Team.deleteOne({ _id: team._id }),
+    ];
+    const rollbackResults = await Promise.allSettled(rollbackOperations);
+    const rollbackErrors = rollbackResults
+      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+      .map((result) => result.reason);
+    if (rollbackErrors.length > 0) {
+      throw new AggregateError(
+        [error, ...rollbackErrors],
+        'Team creation failed and membership rollback was incomplete',
+      );
+    }
+    throw error;
   }
 
   return team;
@@ -133,6 +178,7 @@ export async function suggestWorkouts(userEmail: string) {
     : latestActivity?.type === 'run' || latestActivity?.type === 'cycle'
       ? 'endurance'
       : undefined;
+  const matchedActivity = activityFocus !== undefined;
   const focus = activityFocus ?? (typeof user.fitnessGoal === 'string' ? user.fitnessGoal : undefined);
 
   if (!focus) {
@@ -142,7 +188,7 @@ export async function suggestWorkouts(userEmail: string) {
   const workouts = await Workout.find({ focus }).lean();
   return workouts.map((workout) => ({
     ...workout,
-    reason: latestActivity
+    reason: matchedActivity && latestActivity
       ? `Matches your recent ${latestActivity.type} activity`
       : `Matches your ${focus} fitness goal`,
   }));
